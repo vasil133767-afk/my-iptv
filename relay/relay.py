@@ -19,8 +19,25 @@
                   сервер сам підтягує свіжу версію кожні 10 хвилин
   PRIVATE_RELAY   1 (за замовчуванням) — VIP-канали йдуть через сервер; 0 — напряму
 VIP-канали йдуть першими, своїми групами.
+
+Канали з груп «для дорослих» (18+, XXX, Adult, Взрослые, Эротика…; шаблон ADULT_GROUPS)
+не потрапляють в основний плейлист і віддаються окремо:
+    http://<сервер>:<порт>/<TOKEN>/adult.m3u
 Якщо такий самий канал є у звичайному плейлисті, звичайна копія прибирається.
+
+Додаткові чужі плейлисти (найнижчий пріоритет, ідуть у кінці):
+  EXTRA_URLS      посилання через пробіл; сервер підтягує їх кожні 10 хвилин
+  EXTRA_EXCLUDE   шаблон: групи й назви, які з них викидаються повністю
+                  (за замовчуванням кіно/серіали, спорт, 18+, дитячі, релакс, VOD)
+  EXTRA_RELAY     1 (за замовчуванням) — через сервер; 0 — напряму
+З них береться лише те, чого ще немає у VIP та в основному плейлисті.
+
+Перевірка потоків (CHECK_INTERVAL, за замовчуванням кожні 3 години): сервер
+перевіряє всі канали, що йдуть через нього. Для каналу з кількома посиланнями
+(VIP, основний, додатковий) береться перше робоче за пріоритетом; канал, у якого
+не працює жодне посилання, з плейлиста прибирається до наступної перевірки.
 """
+import asyncio
 import base64
 import json
 import os
@@ -42,9 +59,48 @@ PLAYLIST_TTL = 600  # кешувати плейлист 10 хвилин
 PRIVATE_FILE = os.environ.get("PRIVATE_FILE", "/opt/iptv-relay/private.m3u")
 PRIVATE_URL = os.environ.get("PRIVATE_URL", "").strip()
 PRIVATE_RELAY = os.environ.get("PRIVATE_RELAY", "1").strip() != "0"  # 0 — VIP напряму
+# групи «для дорослих»: їх немає в основному плейлисті, вони лише за адресою .../adult.m3u
+ADULT_RE = re.compile(os.environ.get(
+    "ADULT_GROUPS", r"18\s*\+|\+\s*18|xxx|adult|erotic|взросл|доросл|эрот|ерот"), re.I)
 
 _cache = {"time": 0.0, "text": ""}
 _private = {"time": 0.0, "text": ""}
+
+EXTRA_URLS = os.environ.get("EXTRA_URLS", "").split()
+EXTRA_RELAY = os.environ.get("EXTRA_RELAY", "1").strip() != "0"
+EXTRA_EXCLUDE = re.compile(os.environ.get("EXTRA_EXCLUDE",
+    r"кин[оа]|фильм|фільм|сериал|серіал|kino|film|movie|serial|vod|cinema|синема|"
+    r"спорт|sport|футбол|football|soccer|setanta|eurosport|матч|match|ufc|nba|nhl|теннис|теніс|"
+    r"18\s*\+|\+\s*18|xxx|adult|взросл|доросл|эрот|ерот|"
+    r"дет[ис]|дитяч|kids|мульт|cartoon|relax|релакс|ревизия|ревізія"), re.I)
+VOD_NAME = re.compile(r"\|\s*(19|20)\d\d\s*\|")      # «Назва|2013|Жанр|...» — це фільм
+VOD_URL = re.compile(r"\.(mp4|mkv|avi|mov|webm)(\?|$)", re.I)
+_extra = {}  # url -> {"time", "text"}
+
+CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "10800"))  # с; 0 — не перевіряти
+CHECK_TIMEOUT = 12
+CHECK_WORKERS = 15
+_alive = {}                                  # url -> True/False за останньою перевіркою
+_stats = {"checked_at": 0.0}
+
+
+async def load_extra(session, url) -> str:
+    c = _extra.setdefault(url, {"time": 0.0, "text": ""})
+    if time.time() - c["time"] > PLAYLIST_TTL or not c["text"]:
+        try:
+            async with session.get(url, headers={"User-Agent": DEFAULT_UA}) as r:
+                if r.status == 200:
+                    c["text"] = await r.text(errors="replace")
+                    c["time"] = time.time()
+        except Exception:
+            pass  # лишається попередня версія
+    return c["text"]
+
+
+def extra_unwanted(block, url) -> bool:
+    name = block[0].rsplit(",", 1)[-1]
+    return bool(EXTRA_EXCLUDE.search(group_of(block)) or EXTRA_EXCLUDE.search(name)
+                or VOD_NAME.search(name) or VOD_URL.search(url))
 
 
 def name_key(extinf: str) -> str:
@@ -150,9 +206,19 @@ def base_url(request) -> str:
     return f"{request.scheme}://{request.host}/{TOKEN}"
 
 
-async def playlist(request):
-    check_token(request)
-    session: ClientSession = request.app["session"]
+def group_of(block) -> str:
+    m = re.search(r'group-title="([^"]*)"', block[0])
+    if m:
+        return m.group(1)
+    g = next((b[8:].strip() for b in block[1:] if b.startswith("#EXTGRP:")), "")
+    return g
+
+
+def is_adult(block) -> bool:
+    return bool(ADULT_RE.search(group_of(block)))
+
+
+async def load_main(session) -> str:
     if time.time() - _cache["time"] > PLAYLIST_TTL or not _cache["text"]:
         # сам плейлист береться з GitHub напряму, без UPSTREAM_PROXY
         async with session.get(PLAYLIST_URL, headers={"User-Agent": DEFAULT_UA}) as r:
@@ -160,38 +226,141 @@ async def playlist(request):
                 raise web.HTTPBadGateway(text=f"GitHub повернув {r.status}")
             _cache["text"] = await r.text()
             _cache["time"] = time.time()
+    return _cache["text"]
 
+
+async def collect(session):
+    """Усі кандидати у порядку пріоритету: VIP, основний, додаткові.
+    Кожен — (block, url, through_server, adult)."""
+    items = []
+    for block, url in parse_m3u(await load_private(session)):
+        items.append((block, url, PRIVATE_RELAY, is_adult(block)))
+    for block, url in parse_m3u(await load_main(session)):
+        items.append((block, url, group_of(block) in RELAY_GROUPS, is_adult(block)))
+    for src in EXTRA_URLS:
+        for block, url in parse_m3u(await load_extra(session, src)):
+            if extra_unwanted(block, url) or is_adult(block):
+                continue
+            items.append((block, url, EXTRA_RELAY, False))
+    return items
+
+
+# ---------- перевірка потоків ----------
+# Перевіряються лише ті, що йдуть через сервер: для них перевірка з Амстердама
+# точна. Канали «напряму» дивляться з українського IP — їх не чіпаємо.
+
+async def probe(session, block, url) -> bool:
+    hdrs = {"User-Agent": DEFAULT_UA, **channel_headers(block)}
+    try:
+        async with session.get(url, headers=hdrs, allow_redirects=True,
+                               timeout=ClientTimeout(total=CHECK_TIMEOUT), **proxy_kw()) as r:
+            if r.status >= 400:
+                return False
+            data = await r.content.read(4096)
+            text = data.decode("utf-8", "replace")
+            if ".m3u" in url.split("?")[0].lower() or "mpegurl" in r.headers.get("Content-Type", "").lower():
+                return "#EXT" in text
+            return len(data) > 0
+    except Exception:
+        return False
+
+
+async def check_all(app):
+    session = app["session"]
+    try:
+        items = await collect(session)
+    except Exception as e:
+        print(f"перевірка: не вдалося зібрати списки ({type(e).__name__})")
+        return
+    todo = {url: block for block, url, through, _ in items if through and url.startswith("http")}
+    sem = asyncio.Semaphore(CHECK_WORKERS)
+
+    async def one(url, block):
+        async with sem:
+            _alive[url] = await probe(session, block, url)
+
+    t0 = time.time()
+    await asyncio.gather(*(one(u, b) for u, b in todo.items()))
+    for u in list(_alive):          # прибрати посилання, яких уже немає у списках
+        if u not in todo:
+            del _alive[u]
+    _stats["checked_at"] = time.time()
+    dead = sum(1 for v in _alive.values() if not v)
+    print(f"перевірка: {len(todo)} потоків за {time.time() - t0:.0f} с, не працює {dead}", flush=True)
+
+
+async def checker_loop(app):
+    await asyncio.sleep(5)
+    while True:
+        await check_all(app)
+        await asyncio.sleep(CHECK_INTERVAL)
+
+
+def works(url, through) -> bool:
+    """Ще не перевірене або напряму — вважаємо робочим."""
+    return not through or _alive.get(url, True)
+
+
+async def build(request, adult: bool):
+    """adult=False — основний плейлист без «дорослих» груп; True — лише вони.
+    Для кожного каналу (за назвою) береться перше РОБОЧЕ посилання за пріоритетом
+    VIP > основний > додаткові. Назву й групу канал бере від першого кандидата."""
+    check_token(request)
+    session: ClientSession = request.app["session"]
     base = base_url(request)
+    await load_main(session)
     header = next((l.strip() for l in _cache["text"].splitlines() if l.startswith("#EXTM3U")), "#EXTM3U")
-    out, relayed, dropped = [header], 0, 0
 
-    # 1) VIP-канали першими, своїми групами; за замовчуванням теж через сервер
-    vip = parse_m3u(await load_private(session))
-    vip_names = {name_key(b[0]) for b, _ in vip} - {""}
-    for block, url in vip:
-        if PRIVATE_RELAY and url.startswith("http"):
-            hdrs = channel_headers(block)
-            block = [block[0]] + [b for b in block[1:] if not b.startswith("#EXTVLCOPT")]
-            url = relay_link(base, url, hdrs)
-            relayed += 1
-        out.extend(block + [url])
+    excluded = 0
+    if not adult:
+        for src in EXTRA_URLS:
+            excluded += sum(1 for b, u in parse_m3u(await load_extra(session, src))
+                            if extra_unwanted(b, u) or is_adult(b))
+    items = [it for it in await collect(session) if it[3] == adult]
 
-    # 2) звичайний плейлист без каналів, які вже є у VIP
-    for block, url in parse_m3u(_cache["text"]):
-        if name_key(block[0]) in vip_names:
-            dropped += 1
+    groups, order = {}, []
+    for i, it in enumerate(items):
+        key = name_key(it[0][0]) or f"#{i}"
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(it)
+
+    out, relayed, count, dead, replaced, dups = [header], 0, 0, 0, 0, 0
+    for key in order:
+        cands = groups[key]
+        pick = next((c for c in cands if works(c[1], c[2])), None)
+        if pick is None:
+            dead += 1
             continue
-        m = re.search(r'group-title="([^"]*)"', block[0])
-        if m and m.group(1) in RELAY_GROUPS and url.startswith("http"):
+        dups += len(cands) - 1
+        if pick is not cands[0]:
+            replaced += 1
+        block, url, through, _ = pick
+        block = [cands[0][0][0]] + block[1:]   # назва й група від пріоритетного запису
+        if through and url.startswith("http"):
             hdrs = channel_headers(block)
             # тюнеру більше не треба підставляти UA/referrer — це робить сервер
             block = [block[0]] + [b for b in block[1:] if not b.startswith("#EXTVLCOPT")]
             url = relay_link(base, url, hdrs)
             relayed += 1
         out.extend(block + [url])
+        count += 1
+    checked = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(_stats["checked_at"])) if _stats["checked_at"] else "ще ні"
     return web.Response(text="\n".join(out) + "\n", content_type="audio/x-mpegurl",
-                        headers={"X-Relayed-Channels": str(relayed), "X-VIP-Channels": str(len(vip)),
-                                 "X-Duplicates-Removed": str(dropped)})
+                        headers={"X-Channels": str(count), "X-Relayed-Channels": str(relayed),
+                                 "X-Duplicates-Removed": str(dups),
+                                 "X-Replaced-By-Working-Duplicate": str(replaced),
+                                 "X-Dead-Removed": str(dead), "X-Extra-Excluded": str(excluded),
+                                 "X-Last-Check": checked})
+
+
+async def playlist(request):
+    return await build(request, adult=False)
+
+
+async def playlist_adult(request):
+    return await build(request, adult=True)
 
 
 def rewrite_m3u8(text: str, src: str, base: str, headers: dict) -> str:
@@ -261,15 +430,20 @@ async def stream(request):
 
 async def on_startup(app):
     app["session"] = make_session()
+    if CHECK_INTERVAL > 0:
+        app["checker"] = asyncio.create_task(checker_loop(app))
 
 
 async def on_cleanup(app):
+    if "checker" in app:
+        app["checker"].cancel()
     await app["session"].close()
 
 
 def make_app():
     app = web.Application()
     app.router.add_get("/{token}/playlist.m3u", playlist)
+    app.router.add_get("/{token}/adult.m3u", playlist_adult)
     app.router.add_get("/{token}/s/{data}", stream)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
