@@ -77,14 +77,17 @@ EXTRA_URLS = os.environ.get("EXTRA_URLS", "").split()
 EXTRA_RELAY = os.environ.get("EXTRA_RELAY", "1").strip() != "0"
 # Що викидається з додаткових плейлистів: причина -> шаблон (по групі та назві)
 EXTRA_DROP = [
-    ("кіно/серіали", r"кин[оа]|фильм|фільм|сериал|серіал|kino|film|movie|serial|vod|cinema|синема"),
-    ("спорт", r"спорт|sport|футбол|football|soccer|setanta|eurosport|матч|match|ufc|nba|nhl|теннис|теніс"),
+    ("18+", r"18\s*\+|\+\s*18|xxx|adult|взросл|доросл|эрот|ерот"),
+    ("кіно: фільмотеки", r"кинозал|кіноза|kino\s*zal|kino\+|usba|vod\b"),
+    ("кіно: ефірні кіноканали", r"кин[оа]|фильм|фільм|сериал|серіал|kino|film|movie|serial|cinema|синема"),
+    ("спорт", r"спорт|sport|футбол|football|soccer|setanta|eurosport|матч|match|ufc|nba|nhl|теннис|теніс|"
+              r"хокке|хоккей|кхл|khl|fight|бокс|\bbox|dazn|bundesliga|racing|баскет|basket|формул|\bf1\b|\bстарт\b"),
     ("18+", r"18\s*\+|\+\s*18|xxx|adult|взросл|доросл|эрот|ерот"),
     ("дитячі", r"дет[иcс]|детск|дитяч|kids|child|мульт|cartoon|disney|nickelodeon|nick jr|карусель|малыш|малюк"),
     ("релакс", r"relax|релакс"),
     ("інші країни", r"балти|baltic|латв|latvi|литв|lithuan|эстон|eston|армен|armen|молдов|moldov|казах|kazakh|qazaq"),
     ("службові", r"ревизия|ревізія"),
-    ("радіо", r"\bfm\b|радіо|радио|radio"),
+    ("радіо", r"fm\b|\bfm|радіо|радио|radio|nostalgie|\bnrj\b|\bmaximum\b"),
 ]
 if os.environ.get("EXTRA_EXCLUDE"):
     EXTRA_DROP.append(("власний фільтр", os.environ["EXTRA_EXCLUDE"]))
@@ -139,8 +142,10 @@ def extra_drop_reason(block, url) -> str:
     """Причина, з якої канал із додаткового плейлиста викидається, або ''."""
     name = block[0].rsplit(",", 1)[-1]
     text = group_of(block) + " " + name
+    if is_adult(block):
+        return "18+"
     if VOD_NAME.search(name) or VOD_URL.search(url):
-        return "кіно/серіали"
+        return "кіно: фільмотеки"
     for reason, rx in EXTRA_DROP:
         if rx.search(text):
             return reason
@@ -148,6 +153,24 @@ def extra_drop_reason(block, url) -> str:
         return "інші країни"
     if is_adult(block):
         return "18+"
+    return ""
+
+
+# Правила для ВСІХ джерел (VIP, основний, додаткові)
+OCCUPIED = re.compile(r"novoross|новоросс|oplot|оплот|lugansk|луганск|luhansk|crimea\s*24|крым\s*24|"
+                      r"pervyy\s*respublik|первый\s*республик|gorlovk|горловк|donetsk|донецк|tavriya|таврия", re.I)
+SUSPILNE = re.compile(r"суспільн|suspiln", re.I)
+SUSPILNE_KEEP = re.compile(r"перш|pershyi|культур|kultur|спорт|sport|новин|novyn|news|\(t2\)", re.I)
+
+
+def global_drop_reason(block) -> str:
+    name = block[0].rsplit(",", 1)[-1]
+    if OCCUPIED.search(name):
+        return "окуповані території"
+    if SUSPILNE.search(name) and not SUSPILNE_KEEP.search(name):
+        return "регіональні Суспільне"
+    if "iptv.org.ua" in name or "🛠" in name:
+        return "службові"
     return ""
 
 
@@ -173,17 +196,30 @@ def set_group(extinf: str, group: str) -> str:
     return extinf.replace("#EXTINF:-1", f'#EXTINF:-1 group-title="{group}"', 1)
 
 
-_UA_RU = str.maketrans({"і": "и", "ї": "и", "й": "и", "є": "е", "ё": "е", "ґ": "г", "ъ": "", "ь": "", "'": "", "’": ""})
+_CYR = {"а": "a", "б": "b", "в": "v", "г": "h", "ґ": "g", "д": "d", "е": "e", "є": "ie", "ё": "e",
+        "ж": "zh", "з": "z", "и": "y", "і": "i", "ї": "i", "й": "i", "к": "k", "л": "l", "м": "m",
+        "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh",
+        "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ъ": "", "ь": "", "ы": "y", "э": "e", "ю": "iu",
+        "я": "ia", "'": "", "’": "", "+": " plus "}
+_TRANSLIT = str.maketrans(_CYR)
 
 
 def name_key(extinf: str) -> str:
-    """Назва без «HD», дужок, «Україна/Украина/UA», «TV/ТВ» і з однаковими
-    і/и, є/е тощо — для пошуку того самого каналу під різними назвами."""
+    """Ключ для пошуку того самого каналу під різними назвами: латиниця й кирилиця
+    зводяться до одного вигляду (Inter = Інтер, Suspilne = Суспільне), без «HD»,
+    дужок, «Україна/UA», «TV/ТВ»."""
     name = extinf.rsplit(",", 1)[-1].lower()
     name = re.sub(r"\(.*?\)|\[.*?\]|[ⓈⒼⓎⓋⓄ]", " ", name)
-    name = name.translate(_UA_RU)
-    name = re.sub(r"\b(hd|fhd|uhd|sd|4k|tv|тв|ua|ukraine|украина|украiна|orig|original)\b", " ", name)
-    return re.sub(r"\W+", "", name)
+    name = name.translate(_TRANSLIT)
+    name = re.sub(r"\b(hd|fhd|uhd|sd|4k|tv|tb|ua|orig|original)\b", " ", name)
+    name = re.sub(r"[^a-z0-9]+", "", name)
+    for a, b in (("shch", "s"), ("kh", "x"), ("zh", "z"), ("ch", "c"), ("sh", "s"), ("ts", "c"),
+                 ("ya", "ia"), ("yu", "iu"), ("ye", "ie"), ("h", "g"), ("y", "i"), ("j", "i"), ("w", "v")):
+        name = name.replace(a, b)
+    short = re.sub(r"ukraine|ukraina|ukrainy", "", name)
+    if len(short) >= 3 and not short.isdigit():   # «Україна 24» не зводимо до «24»
+        name = short
+    return re.sub(r"(.)\1+", r"\1", name)
 
 
 def parse_m3u(text: str):
@@ -309,18 +345,30 @@ async def collect(session, drops=None):
     Кожен — (block, url, through_server, adult, source).
     drops (якщо дано) отримує (причина, група джерела, назва) викинутих з додаткових."""
     items = []
+
+    def gdrop(block, src):
+        reason = global_drop_reason(block)
+        if reason and drops is not None:
+            drops.append((reason, f"{group_of(block) or '(без групи)'} [{src}]", block[0].rsplit(",", 1)[-1]))
+        return bool(reason)
+
     for block, url in parse_m3u(await load_private(session)):
-        items.append((block, url, PRIVATE_RELAY, is_adult(block), "vip"))
+        if not gdrop(block, "VIP"):
+            items.append((block, url, PRIVATE_RELAY, is_adult(block), "vip"))
     for block, url in parse_m3u(await load_main(session)):
-        items.append((block, url, group_of(block) in RELAY_GROUPS, is_adult(block), "main"))
+        if not gdrop(block, "основний"):
+            items.append((block, url, group_of(block) in RELAY_GROUPS, is_adult(block), "main"))
+    ua_keys = {name_key(it[0][0]) for it in items if group_of(it[0]) == "Україна"} - {""}
     for src in EXTRA_URLS:
         for block, url in parse_m3u(await load_extra(session, src)):
-            reason = extra_drop_reason(block, url)
+            reason = global_drop_reason(block) or extra_drop_reason(block, url)
             if reason:
                 if drops is not None:
                     drops.append((reason, group_of(block) or "(без групи)", block[0].rsplit(",", 1)[-1]))
                 continue
             grp = extra_group(block, url)
+            if grp != "Ace Stream" and name_key(block[0]) in ua_keys:
+                grp = "Україна"   # той самий канал є серед українських в основному списку
             # Ace Stream і українські — напряму; решта — через сервер
             through = EXTRA_RELAY and url.startswith("http") and grp not in ("Ace Stream", "Україна")
             block = [set_group(block[0], grp)] + block[1:]
@@ -480,7 +528,7 @@ async def report(request):
     L.append(f"== Групи в плейлисті: {len(picked)} каналів")
     L += [f"{n:6}  {g}" for g, n in sorted(sizes.items(), key=lambda x: -x[1])]
 
-    L += ["", f"== Викинуто фільтром з додаткових плейлистів: {len(rep['drops'])} (не дублі)"]
+    L += ["", f"== Викинуто фільтром і вашими правилами: {len(rep['drops'])} (не мертві й не дублі)"]
     by_reason = {}
     for reason, grp, _ in rep["drops"]:
         by_reason.setdefault(reason, {}).setdefault(grp, 0)
@@ -488,6 +536,10 @@ async def report(request):
     for reason, grps in sorted(by_reason.items(), key=lambda x: -sum(x[1].values())):
         L.append(f"-- {reason}: {sum(grps.values())}")
         L += [f"{n:6}  {g}" for g, n in sorted(grps.items(), key=lambda x: -x[1])]
+
+    film = sorted({n.strip() for r, _, n in rep["drops"] if r == "кіно: ефірні кіноканали"})
+    L += ["", f"== Ефірні кіноканали, які зараз відкидаються ({len(film)} назв без повторів)"]
+    L += [f"  {n}" for n in film]
 
     L += ["", f"== Злито в «{SMALL_GROUP_NAME}» (групи до {SMALL_GROUP} каналів): {len(rep['small'])}"]
     L += [f"{n:6}  {g}" for g, n in sorted(rep["small"].items(), key=lambda x: -x[1])]
