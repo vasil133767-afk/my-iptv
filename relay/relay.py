@@ -84,6 +84,7 @@ EXTRA_DROP = [
     ("релакс", r"relax|релакс"),
     ("інші країни", r"балти|baltic|латв|latvi|литв|lithuan|эстон|eston|армен|armen|молдов|moldov|казах|kazakh|qazaq"),
     ("службові", r"ревизия|ревізія"),
+    ("радіо", r"\bfm\b|радіо|радио|radio"),
 ]
 if os.environ.get("EXTRA_EXCLUDE"):
     EXTRA_DROP.append(("власний фільтр", os.environ["EXTRA_EXCLUDE"]))
@@ -99,6 +100,11 @@ EXTRA_GROUPS = [
     ("Музика", re.compile(r"музык|музик|music", re.I)),
     ("Пізнавальні", re.compile(r"познават|пізнавал|docum|науч", re.I)),
 ]
+# Українські канали: віддають потік лише на український IP, тому йдуть напряму
+# і з Амстердама не перевіряються (там вони виглядали б мертвими).
+UA_NAME = re.compile(r"[іїєґІЇЄҐ]|\bUA\b|суспільн|україн|укра|київ|киев|iнтер|\bictv\b|\bстб\b|спресо|"
+                     r"1\s*\+\s*1|2\s*\+\s*2|\bтет\b|нло\s*tv|новий канал|прямий|рада\b|24 канал|5 канал", re.I)
+ACE_URL = re.compile(r"^acestream:|:6878/|/ace/(getstream|manifest)", re.I)
 EXTRA_DEFAULT_GROUP = os.environ.get("EXTRA_DEFAULT_GROUP", "VPN")
 SMALL_GROUP = int(os.environ.get("SMALL_GROUP", "5"))   # групи з ≤5 каналів -> «Інше»
 SMALL_GROUP_NAME = "Інше"
@@ -145,11 +151,15 @@ def extra_drop_reason(block, url) -> str:
     return ""
 
 
+def is_ukrainian(block) -> bool:
+    return tvg_id(block[0]).endswith(".ua") or bool(UA_NAME.search(block[0].rsplit(",", 1)[-1]))
+
+
 def extra_group(block, url) -> str:
     g = group_of(block)
-    if url.startswith("acestream:"):
+    if ACE_URL.search(url):
         return "Ace Stream"
-    if tvg_id(block[0]).endswith(".ua"):
+    if is_ukrainian(block):
         return "Україна"
     for name, rx in EXTRA_GROUPS:
         if rx.search(g):
@@ -310,8 +320,10 @@ async def collect(session, drops=None):
                 if drops is not None:
                     drops.append((reason, group_of(block) or "(без групи)", block[0].rsplit(",", 1)[-1]))
                 continue
-            through = EXTRA_RELAY and url.startswith("http")
-            block = [set_group(block[0], extra_group(block, url))] + block[1:]
+            grp = extra_group(block, url)
+            # Ace Stream і українські — напряму; решта — через сервер
+            through = EXTRA_RELAY and url.startswith("http") and grp not in ("Ace Stream", "Україна")
+            block = [set_group(block[0], grp)] + block[1:]
             items.append((block, url, through, False, "extra"))
     return items
 
