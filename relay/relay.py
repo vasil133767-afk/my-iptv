@@ -27,8 +27,11 @@ VIP-канали йдуть першими, своїми групами.
 
 Додаткові чужі плейлисти (найнижчий пріоритет, ідуть у кінці):
   EXTRA_URLS      посилання через пробіл; сервер підтягує їх кожні 10 хвилин
-  EXTRA_EXCLUDE   шаблон: групи й назви, які з них викидаються повністю
-                  (за замовчуванням кіно/серіали, спорт, 18+, дитячі, релакс, VOD)
+  З них повністю викидаються: кіно/серіали (VOD), спорт, 18+, дитячі, релакс,
+  інші країни (Балтія, Вірменія, Молдова, Казахстан). EXTRA_EXCLUDE — свій шаблон на додачу.
+  Решта розкладається по групах: Україна, Музика, Пізнавальні, Ace Stream,
+  інше — у групу EXTRA_DEFAULT_GROUP («VPN»). Групи до SMALL_GROUP (5) каналів -> «Інше».
+  Звіт про все це: http://<сервер>:<порт>/<TOKEN>/report.txt
   EXTRA_RELAY     1 (за замовчуванням) — через сервер; 0 — напряму
 З них береться лише те, чого ще немає у VIP та в основному плейлисті.
 
@@ -46,6 +49,10 @@ import time
 import urllib.parse
 
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
+try:
+    from aiohttp import ClientConnectionResetError
+except ImportError:  # старші версії aiohttp
+    ClientConnectionResetError = ConnectionResetError
 
 TOKEN = os.environ["TOKEN"]
 PLAYLIST_URL = os.environ.get(
@@ -68,13 +75,33 @@ _private = {"time": 0.0, "text": ""}
 
 EXTRA_URLS = os.environ.get("EXTRA_URLS", "").split()
 EXTRA_RELAY = os.environ.get("EXTRA_RELAY", "1").strip() != "0"
-EXTRA_EXCLUDE = re.compile(os.environ.get("EXTRA_EXCLUDE",
-    r"кин[оа]|фильм|фільм|сериал|серіал|kino|film|movie|serial|vod|cinema|синема|"
-    r"спорт|sport|футбол|football|soccer|setanta|eurosport|матч|match|ufc|nba|nhl|теннис|теніс|"
-    r"18\s*\+|\+\s*18|xxx|adult|взросл|доросл|эрот|ерот|"
-    r"дет[ис]|дитяч|kids|мульт|cartoon|relax|релакс|ревизия|ревізія"), re.I)
+# Що викидається з додаткових плейлистів: причина -> шаблон (по групі та назві)
+EXTRA_DROP = [
+    ("кіно/серіали", r"кин[оа]|фильм|фільм|сериал|серіал|kino|film|movie|serial|vod|cinema|синема"),
+    ("спорт", r"спорт|sport|футбол|football|soccer|setanta|eurosport|матч|match|ufc|nba|nhl|теннис|теніс"),
+    ("18+", r"18\s*\+|\+\s*18|xxx|adult|взросл|доросл|эрот|ерот"),
+    ("дитячі", r"дет[иcс]|детск|дитяч|kids|child|мульт|cartoon|disney|nickelodeon|nick jr|карусель|малыш|малюк"),
+    ("релакс", r"relax|релакс"),
+    ("інші країни", r"балти|baltic|латв|latvi|литв|lithuan|эстон|eston|армен|armen|молдов|moldov|казах|kazakh|qazaq"),
+    ("службові", r"ревизия|ревізія"),
+]
+if os.environ.get("EXTRA_EXCLUDE"):
+    EXTRA_DROP.append(("власний фільтр", os.environ["EXTRA_EXCLUDE"]))
+EXTRA_DROP = [(r, re.compile(p, re.I)) for r, p in EXTRA_DROP]
+FOREIGN_ID = re.compile(r"\.(kz|am|md|lv|lt|ee)(@|$)", re.I)
 VOD_NAME = re.compile(r"\|\s*(19|20)\d\d\s*\|")      # «Назва|2013|Жанр|...» — це фільм
 VOD_URL = re.compile(r"\.(mp4|mkv|avi|mov|webm)(\?|$)", re.I)
+
+# Куди кладуться канали з додаткових плейлистів: перша відповідна група
+EXTRA_GROUPS = [
+    ("Ace Stream", re.compile(r"ace\s*stream|торрент|torrent", re.I)),
+    ("Україна", re.compile(r"укра|ukrain|🇺🇦", re.I)),
+    ("Музика", re.compile(r"музык|музик|music", re.I)),
+    ("Пізнавальні", re.compile(r"познават|пізнавал|docum|науч", re.I)),
+]
+EXTRA_DEFAULT_GROUP = os.environ.get("EXTRA_DEFAULT_GROUP", "VPN")
+SMALL_GROUP = int(os.environ.get("SMALL_GROUP", "5"))   # групи з ≤5 каналів -> «Інше»
+SMALL_GROUP_NAME = "Інше"
 _extra = {}  # url -> {"time", "text"}
 
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "10800"))  # с; 0 — не перевіряти
@@ -97,17 +124,55 @@ async def load_extra(session, url) -> str:
     return c["text"]
 
 
-def extra_unwanted(block, url) -> bool:
+def tvg_id(extinf: str) -> str:
+    m = re.search(r'tvg-id="([^"]+)"', extinf)
+    return m.group(1).split("@")[0].lower() if m else ""
+
+
+def extra_drop_reason(block, url) -> str:
+    """Причина, з якої канал із додаткового плейлиста викидається, або ''."""
     name = block[0].rsplit(",", 1)[-1]
-    return bool(EXTRA_EXCLUDE.search(group_of(block)) or EXTRA_EXCLUDE.search(name)
-                or VOD_NAME.search(name) or VOD_URL.search(url))
+    text = group_of(block) + " " + name
+    if VOD_NAME.search(name) or VOD_URL.search(url):
+        return "кіно/серіали"
+    for reason, rx in EXTRA_DROP:
+        if rx.search(text):
+            return reason
+    if FOREIGN_ID.search(tvg_id(block[0])):
+        return "інші країни"
+    if is_adult(block):
+        return "18+"
+    return ""
+
+
+def extra_group(block, url) -> str:
+    g = group_of(block)
+    if url.startswith("acestream:"):
+        return "Ace Stream"
+    if tvg_id(block[0]).endswith(".ua"):
+        return "Україна"
+    for name, rx in EXTRA_GROUPS:
+        if rx.search(g):
+            return name
+    return EXTRA_DEFAULT_GROUP
+
+
+def set_group(extinf: str, group: str) -> str:
+    if 'group-title="' in extinf:
+        return re.sub(r'group-title="[^"]*"', f'group-title="{group}"', extinf)
+    return extinf.replace("#EXTINF:-1", f'#EXTINF:-1 group-title="{group}"', 1)
+
+
+_UA_RU = str.maketrans({"і": "и", "ї": "и", "й": "и", "є": "е", "ё": "е", "ґ": "г", "ъ": "", "ь": "", "'": "", "’": ""})
 
 
 def name_key(extinf: str) -> str:
-    """Назва каналу без «HD», дужок і розділових знаків — для пошуку дублів."""
+    """Назва без «HD», дужок, «Україна/Украина/UA», «TV/ТВ» і з однаковими
+    і/и, є/е тощо — для пошуку того самого каналу під різними назвами."""
     name = extinf.rsplit(",", 1)[-1].lower()
-    name = re.sub(r"\(.*?\)|\[.*?\]|[ⓈⒼⓎⓋⓄ]", "", name)
-    name = re.sub(r"\b(hd|fhd|uhd|sd|4k)\b", "", name)
+    name = re.sub(r"\(.*?\)|\[.*?\]|[ⓈⒼⓎⓋⓄ]", " ", name)
+    name = name.translate(_UA_RU)
+    name = re.sub(r"\b(hd|fhd|uhd|sd|4k|tv|тв|ua|ukraine|украина|украiна|orig|original)\b", " ", name)
     return re.sub(r"\W+", "", name)
 
 
@@ -229,19 +294,25 @@ async def load_main(session) -> str:
     return _cache["text"]
 
 
-async def collect(session):
+async def collect(session, drops=None):
     """Усі кандидати у порядку пріоритету: VIP, основний, додаткові.
-    Кожен — (block, url, through_server, adult)."""
+    Кожен — (block, url, through_server, adult, source).
+    drops (якщо дано) отримує (причина, група джерела, назва) викинутих з додаткових."""
     items = []
     for block, url in parse_m3u(await load_private(session)):
-        items.append((block, url, PRIVATE_RELAY, is_adult(block)))
+        items.append((block, url, PRIVATE_RELAY, is_adult(block), "vip"))
     for block, url in parse_m3u(await load_main(session)):
-        items.append((block, url, group_of(block) in RELAY_GROUPS, is_adult(block)))
+        items.append((block, url, group_of(block) in RELAY_GROUPS, is_adult(block), "main"))
     for src in EXTRA_URLS:
         for block, url in parse_m3u(await load_extra(session, src)):
-            if extra_unwanted(block, url) or is_adult(block):
+            reason = extra_drop_reason(block, url)
+            if reason:
+                if drops is not None:
+                    drops.append((reason, group_of(block) or "(без групи)", block[0].rsplit(",", 1)[-1]))
                 continue
-            items.append((block, url, EXTRA_RELAY, False))
+            through = EXTRA_RELAY and url.startswith("http")
+            block = [set_group(block[0], extra_group(block, url))] + block[1:]
+            items.append((block, url, through, False, "extra"))
     return items
 
 
@@ -272,7 +343,7 @@ async def check_all(app):
     except Exception as e:
         print(f"перевірка: не вдалося зібрати списки ({type(e).__name__})")
         return
-    todo = {url: block for block, url, through, _ in items if through and url.startswith("http")}
+    todo = {it[1]: it[0] for it in items if it[2] and it[1].startswith("http")}
     sem = asyncio.Semaphore(CHECK_WORKERS)
 
     async def one(url, block):
@@ -301,43 +372,60 @@ def works(url, through) -> bool:
     return not through or _alive.get(url, True)
 
 
-async def build(request, adult: bool):
-    """adult=False — основний плейлист без «дорослих» груп; True — лише вони.
-    Для кожного каналу (за назвою) береться перше РОБОЧЕ посилання за пріоритетом
-    VIP > основний > додаткові. Назву й групу канал бере від першого кандидата."""
-    check_token(request)
-    session: ClientSession = request.app["session"]
-    base = base_url(request)
-    await load_main(session)
-    header = next((l.strip() for l in _cache["text"].splitlines() if l.startswith("#EXTM3U")), "#EXTM3U")
+async def assemble(session, adult: bool):
+    """Плейлист як список (block, url, through) плюс дані для звіту.
+    Для кожного каналу береться перше РОБОЧЕ посилання за пріоритетом
+    VIP > основний > додаткові; назву й групу канал бере від першого кандидата."""
+    drops = []
+    items = [it for it in await collect(session, drops) if it[3] == adult]
 
-    excluded = 0
-    if not adult:
-        for src in EXTRA_URLS:
-            excluded += sum(1 for b, u in parse_m3u(await load_extra(session, src))
-                            if extra_unwanted(b, u) or is_adult(b))
-    items = [it for it in await collect(session) if it[3] == adult]
-
-    groups, order = {}, []
+    groups, order, by_id = {}, [], {}
     for i, it in enumerate(items):
         key = name_key(it[0][0]) or f"#{i}"
+        tid = tvg_id(it[0][0])
+        if tid and tid in by_id and key not in groups:
+            key = by_id[tid]               # той самий tvg-id під іншою назвою
+        if tid:
+            by_id.setdefault(tid, key)
         if key not in groups:
             groups[key] = []
             order.append(key)
         groups[key].append(it)
 
-    out, relayed, count, dead, replaced, dups = [header], 0, 0, 0, 0, 0
+    picked, dead_list, st = [], [], {"dups": 0, "replaced": 0}
     for key in order:
         cands = groups[key]
         pick = next((c for c in cands if works(c[1], c[2])), None)
         if pick is None:
-            dead += 1
+            dead_list.append((group_of(cands[0][0]), cands[0][0][0].rsplit(",", 1)[-1], len(cands)))
             continue
-        dups += len(cands) - 1
+        st["dups"] += len(cands) - 1
         if pick is not cands[0]:
-            replaced += 1
-        block, url, through, _ = pick
-        block = [cands[0][0][0]] + block[1:]   # назва й група від пріоритетного запису
+            st["replaced"] += 1
+        picked.append(([cands[0][0][0]] + pick[0][1:], pick[1], pick[2]))
+
+    # дрібні групи -> «Інше»
+    sizes = {}
+    for block, _, _ in picked:
+        sizes[group_of(block)] = sizes.get(group_of(block), 0) + 1
+    small = {g: n for g, n in sizes.items()
+             if n <= SMALL_GROUP and g not in (SMALL_GROUP_NAME, "Україна", "Росія", EXTRA_DEFAULT_GROUP)}
+    if small and not adult:
+        picked = [([set_group(b[0], SMALL_GROUP_NAME)] + b[1:] if group_of(b) in small else b, u, t)
+                  for b, u, t in picked]
+    return picked, {"drops": drops, "dead": dead_list, "small": small, **st}
+
+
+async def build(request, adult: bool):
+    check_token(request)
+    session: ClientSession = request.app["session"]
+    base = base_url(request)
+    await load_main(session)
+    header = next((l.strip() for l in _cache["text"].splitlines() if l.startswith("#EXTM3U")), "#EXTM3U")
+    picked, rep = await assemble(session, adult)
+
+    out, relayed = [header], 0
+    for block, url, through in picked:
         if through and url.startswith("http"):
             hdrs = channel_headers(block)
             # тюнеру більше не треба підставляти UA/referrer — це робить сервер
@@ -345,14 +433,18 @@ async def build(request, adult: bool):
             url = relay_link(base, url, hdrs)
             relayed += 1
         out.extend(block + [url])
-        count += 1
-    checked = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(_stats["checked_at"])) if _stats["checked_at"] else "ще ні"
     return web.Response(text="\n".join(out) + "\n", content_type="audio/x-mpegurl",
-                        headers={"X-Channels": str(count), "X-Relayed-Channels": str(relayed),
-                                 "X-Duplicates-Removed": str(dups),
-                                 "X-Replaced-By-Working-Duplicate": str(replaced),
-                                 "X-Dead-Removed": str(dead), "X-Extra-Excluded": str(excluded),
-                                 "X-Last-Check": checked})
+                        headers={"X-Channels": str(len(picked)), "X-Relayed-Channels": str(relayed),
+                                 "X-Duplicates-Removed": str(rep["dups"]),
+                                 "X-Replaced-By-Working-Duplicate": str(rep["replaced"]),
+                                 "X-Dead-Removed": str(len(rep["dead"])),
+                                 "X-Extra-Excluded": str(len(rep["drops"])),
+                                 "X-Last-Check": last_check()})
+
+
+def last_check() -> str:
+    t = _stats["checked_at"]
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)) if t else "ще ні"
 
 
 async def playlist(request):
@@ -361,6 +453,38 @@ async def playlist(request):
 
 async def playlist_adult(request):
     return await build(request, adult=True)
+
+
+async def report(request):
+    """Звіт: групи, що вийшли; що викинуто фільтром; мертві; злиті дрібні групи."""
+    check_token(request)
+    session: ClientSession = request.app["session"]
+    picked, rep = await assemble(session, adult=False)
+    L = [f"Звіт ретранслятора. Остання перевірка потоків: {last_check()}", ""]
+
+    sizes = {}
+    for b, _, _ in picked:
+        sizes[group_of(b)] = sizes.get(group_of(b), 0) + 1
+    L.append(f"== Групи в плейлисті: {len(picked)} каналів")
+    L += [f"{n:6}  {g}" for g, n in sorted(sizes.items(), key=lambda x: -x[1])]
+
+    L += ["", f"== Викинуто фільтром з додаткових плейлистів: {len(rep['drops'])} (не дублі)"]
+    by_reason = {}
+    for reason, grp, _ in rep["drops"]:
+        by_reason.setdefault(reason, {}).setdefault(grp, 0)
+        by_reason[reason][grp] += 1
+    for reason, grps in sorted(by_reason.items(), key=lambda x: -sum(x[1].values())):
+        L.append(f"-- {reason}: {sum(grps.values())}")
+        L += [f"{n:6}  {g}" for g, n in sorted(grps.items(), key=lambda x: -x[1])]
+
+    L += ["", f"== Злито в «{SMALL_GROUP_NAME}» (групи до {SMALL_GROUP} каналів): {len(rep['small'])}"]
+    L += [f"{n:6}  {g}" for g, n in sorted(rep["small"].items(), key=lambda x: -x[1])]
+
+    L += ["", f"== Мертві канали (не працює жодне посилання): {len(rep['dead'])}"]
+    L += [f"  [{g}] {n}" + (f"  (посилань: {k})" if k > 1 else "") for g, n, k in rep["dead"]]
+
+    L += ["", f"Дублів прибрано: {rep['dups']}; замінено робочим дублем: {rep['replaced']}"]
+    return web.Response(text="\n".join(L) + "\n", content_type="text/plain", charset="utf-8")
 
 
 def rewrite_m3u8(text: str, src: str, base: str, headers: dict) -> str:
@@ -420,9 +544,14 @@ async def stream(request):
             if h in r.headers:
                 resp.headers[h] = r.headers[h]
         await resp.prepare(request)
-        async for chunk in r.content.iter_chunked(65536):
-            await resp.write(chunk)
-        await resp.write_eof()
+        try:
+            async for chunk in r.content.iter_chunked(65536):
+                await resp.write(chunk)
+            await resp.write_eof()
+        except (ConnectionError, ClientConnectionResetError):
+            pass  # тюнер перемкнув канал або відключився — це нормально
+        except Exception:
+            pass  # джерело обірвало потік посередині
         return resp
     finally:
         r.release()
@@ -444,6 +573,7 @@ def make_app():
     app = web.Application()
     app.router.add_get("/{token}/playlist.m3u", playlist)
     app.router.add_get("/{token}/adult.m3u", playlist_adult)
+    app.router.add_get("/{token}/report.txt", report)
     app.router.add_get("/{token}/s/{data}", stream)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
