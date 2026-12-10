@@ -163,7 +163,43 @@ SUSPILNE = re.compile(r"суспільн|suspiln", re.I)
 SUSPILNE_KEEP = re.compile(r"перш|pershyi|культур|kultur|спорт|sport|новин|novyn|news|\(t2\)", re.I)
 
 
-def global_drop_reason(block) -> str:
+# Чорний список: сервери, що замість ефіру показують заставку «оплатіть підписку»,
+# і небажані канали. Вбудовані + файл BLOCK_FILE (рядок = домен або частина назви каналу).
+BLOCK_BUILTIN = ["cinerama.uz"]
+BLOCK_FILE = os.environ.get("BLOCK_FILE", "/opt/iptv-relay/blocklist.txt")
+
+
+def load_blocklist():
+    hosts, names = [], []
+    lines = list(BLOCK_BUILTIN)
+    try:
+        with open(BLOCK_FILE, encoding="utf-8", errors="replace") as f:
+            lines += f.read().splitlines()
+    except OSError:
+        pass
+    for l in lines:
+        l = l.split("#", 1)[0].strip().lower()
+        if not l:
+            continue
+        if re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", l) or re.fullmatch(r"\d+\.\d+\.\d+\.\d+", l):
+            hosts.append(l)
+        else:
+            names.append(l)
+    return hosts, names
+
+
+def blocked(block, url, bl) -> bool:
+    hosts, names = bl
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if any(host == h or host.endswith("." + h) for h in hosts):
+        return True
+    name = block[0].rsplit(",", 1)[-1].lower()
+    return any(n in name for n in names)
+
+
+def global_drop_reason(block, url="", bl=None) -> str:
+    if bl and blocked(block, url, bl):
+        return "чорний список / заставка"
     name = block[0].rsplit(",", 1)[-1]
     if OCCUPIED.search(name):
         return "окуповані території"
@@ -346,22 +382,24 @@ async def collect(session, drops=None):
     drops (якщо дано) отримує (причина, група джерела, назва) викинутих з додаткових."""
     items = []
 
-    def gdrop(block, src):
-        reason = global_drop_reason(block)
+    bl = load_blocklist()
+
+    def gdrop(block, url, src):
+        reason = global_drop_reason(block, url, bl)
         if reason and drops is not None:
             drops.append((reason, f"{group_of(block) or '(без групи)'} [{src}]", block[0].rsplit(",", 1)[-1]))
         return bool(reason)
 
     for block, url in parse_m3u(await load_private(session)):
-        if not gdrop(block, "VIP"):
+        if not gdrop(block, url, "VIP"):
             items.append((block, url, PRIVATE_RELAY, is_adult(block), "vip"))
     for block, url in parse_m3u(await load_main(session)):
-        if not gdrop(block, "основний"):
+        if not gdrop(block, url, "основний"):
             items.append((block, url, group_of(block) in RELAY_GROUPS, is_adult(block), "main"))
     ua_keys = {name_key(it[0][0]) for it in items if group_of(it[0]) == "Україна"} - {""}
     for src in EXTRA_URLS:
         for block, url in parse_m3u(await load_extra(session, src)):
-            reason = global_drop_reason(block) or extra_drop_reason(block, url)
+            reason = global_drop_reason(block, url, bl) or extra_drop_reason(block, url)
             if reason:
                 if drops is not None:
                     drops.append((reason, group_of(block) or "(без групи)", block[0].rsplit(",", 1)[-1]))
