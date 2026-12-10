@@ -122,6 +122,8 @@ CHECK_TIMEOUT = 12
 CHECK_WORKERS = 15
 _alive = {}                                  # url -> True/False за останньою перевіркою
 _stats = {"checked_at": 0.0}
+_index = {}            # ключ каналу -> кандидати (block, url, through) за пріоритетом
+_index_time = [0.0]
 
 
 async def load_extra(session, url) -> str:
@@ -511,21 +513,32 @@ async def assemble(session, adult: bool):
         st["dups"] += len(cands) - 1
         if pick is not cands[0]:
             st["replaced"] += 1
-        picked.append(([cands[0][0][0]] + pick[0][1:], pick[1], pick[2]))
+        picked.append(([cands[0][0][0]] + pick[0][1:], pick[1], pick[2], key))
+        _index[key] = [(c[0], c[1], c[2]) for c in cands]
 
     # дрібні групи -> «Інше»
     sizes = {}
-    for block, _, _ in picked:
+    for block, *_ in picked:
         sizes[group_of(block)] = sizes.get(group_of(block), 0) + 1
     small = {g: n for g, n in sizes.items()
              if n <= SMALL_GROUP and g not in (SMALL_GROUP_NAME, "Україна", "Росія", "Кіно", "Ace Stream", EXTRA_DEFAULT_GROUP)}
     if small and not adult:
-        picked = [([set_group(b[0], SMALL_GROUP_NAME)] + b[1:] if group_of(b) in small else b, u, t)
-                  for b, u, t in picked]
+        picked = [([set_group(b[0], SMALL_GROUP_NAME)] + b[1:] if group_of(b) in small else b, u, t, k)
+                  for b, u, t, k in picked]
+    _index_time[0] = time.time()
     return picked, {"drops": drops, "dead": dead_list, "small": small, **st}
 
 
-async def build(request, adult: bool):
+def channel_id(key: str) -> str:
+    """Постійна адреса каналу для файлу тюнера ('' — якщо стабільного ключа немає)."""
+    if key.startswith("#"):
+        return ""
+    return key.replace("ace:", "ace-", 1)
+
+
+async def build(request, adult: bool, tuner: bool = False):
+    """tuner=True: замість прямих посилань — постійні адреси каналів на сервері
+    (.../ch/<канал>.m3u8). Сервер сам вибирає робоче джерело при кожному увімкненні."""
     check_token(request)
     session: ClientSession = request.app["session"]
     base = base_url(request)
@@ -534,7 +547,12 @@ async def build(request, adult: bool):
     picked, rep = await assemble(session, adult)
 
     out, relayed = [header], 0
-    for block, url, through in picked:
+    for block, url, through, key in picked:
+        cid = channel_id(key) if tuner else ""
+        if cid:
+            block = [block[0]] + [b for b in block[1:] if not b.startswith("#EXTVLCOPT")]
+            out.extend(block + [f"{base}/ch/{cid}.m3u8"])
+            continue
         if through and url.startswith("http"):
             hdrs = channel_headers(block)
             # тюнеру більше не треба підставляти UA/referrer — це робить сервер
@@ -564,6 +582,14 @@ async def playlist_adult(request):
     return await build(request, adult=True)
 
 
+async def tuner_playlist(request):
+    return await build(request, adult=False, tuner=True)
+
+
+async def tuner_playlist_adult(request):
+    return await build(request, adult=True, tuner=True)
+
+
 async def report(request):
     """Звіт: групи, що вийшли; що викинуто фільтром; мертві; злиті дрібні групи."""
     check_token(request)
@@ -572,7 +598,7 @@ async def report(request):
     L = [f"Звіт ретранслятора. Остання перевірка потоків: {last_check()}", ""]
 
     sizes = {}
-    for b, _, _ in picked:
+    for b, *_ in picked:
         sizes[group_of(b)] = sizes.get(group_of(b), 0) + 1
     L.append(f"== Групи в плейлисті: {len(picked)} каналів")
     L += [f"{n:6}  {g}" for g, n in sorted(sizes.items(), key=lambda x: -x[1])]
@@ -612,31 +638,28 @@ def rewrite_m3u8(text: str, src: str, base: str, headers: dict) -> str:
     return "\n".join(out) + "\n"
 
 
-async def stream(request):
-    check_token(request)
-    data = request.match_info["data"].split(".", 1)[0]
-    try:
-        url = dec(data)
-        headers = json.loads(dec(request.query["h"])) if "h" in request.query else {}
-    except Exception:
-        raise web.HTTPBadRequest()
-    if not url.startswith(("http://", "https://")):
-        raise web.HTTPBadRequest()
-
+async def upstream(request, url: str, headers: dict, may_fail: bool = False):
+    """Віддати потік з джерела через сервер. may_fail=True: якщо джерело не працює,
+    повернути None (щоб спробувати інше), а не помилку."""
     up_headers = {"User-Agent": DEFAULT_UA, **headers}
     if "Range" in request.headers:
         up_headers["Range"] = request.headers["Range"]
 
     session: ClientSession = request.app["session"]
     try:
-        r = await session.get(url, headers=up_headers, allow_redirects=True, **proxy_kw())
+        r = await session.get(url, headers=up_headers, allow_redirects=True,
+                              timeout=ClientTimeout(total=None, sock_connect=8, sock_read=15), **proxy_kw())
     except Exception as e:
+        if may_fail:
+            return None
         raise web.HTTPBadGateway(text=f"джерело недоступне: {type(e).__name__}")
 
     try:
         ctype = r.headers.get("Content-Type", "")
         is_playlist = "mpegurl" in ctype.lower() or url.split("?")[0].lower().endswith((".m3u8", ".m3u"))
         if r.status >= 400:
+            if may_fail:
+                return None
             return web.Response(status=r.status, text=f"джерело повернуло {r.status}")
 
         if is_playlist:
@@ -646,6 +669,8 @@ async def stream(request):
                 return web.Response(text=rewrite_m3u8(text, str(r.url), base_url(request), headers),
                                     content_type="application/vnd.apple.mpegurl",
                                     headers={"Cache-Control": "no-cache"})
+            if may_fail:
+                return None
             return web.Response(body=body, status=r.status, content_type=ctype.split(";")[0] or None)
 
         resp = web.StreamResponse(status=r.status)
@@ -666,6 +691,43 @@ async def stream(request):
         r.release()
 
 
+async def stream(request):
+    check_token(request)
+    data = request.match_info["data"].split(".", 1)[0]
+    try:
+        url = dec(data)
+        headers = json.loads(dec(request.query["h"])) if "h" in request.query else {}
+    except Exception:
+        raise web.HTTPBadRequest()
+    if not url.startswith(("http://", "https://")):
+        raise web.HTTPBadRequest()
+    return await upstream(request, url, headers)
+
+
+async def channel(request):
+    """Постійна адреса каналу: сервер бере перше робоче джерело, а якщо воно
+    не відповіло — одразу наступне. Українські (напряму) й Ace — перенаправлення."""
+    check_token(request)
+    cid = request.match_info["cid"].rsplit(".", 1)[0]
+    key = "ace:" + cid[4:] if cid.startswith("ace-") else cid
+    session: ClientSession = request.app["session"]
+    if key not in _index or time.time() - _index_time[0] > PLAYLIST_TTL:
+        await assemble(session, adult=False)
+        await assemble(session, adult=True)
+    cands = _index.get(key)
+    if not cands:
+        raise web.HTTPNotFound(text="такого каналу зараз немає в жодному джерелі")
+    ordered = [c for c in cands if works(c[1], c[2])] + [c for c in cands if not works(c[1], c[2])]
+    for block, url, through in ordered:
+        if not (through and url.startswith("http")):
+            raise web.HTTPFound(url)          # напряму з вашого IP (українські, Ace Stream)
+        resp = await upstream(request, url, channel_headers(block), may_fail=True)
+        if resp is not None:
+            return resp
+        _alive[url] = False                   # до наступної перевірки вважаємо мертвим
+    raise web.HTTPBadGateway(text="жодне джерело каналу зараз не працює")
+
+
 async def on_startup(app):
     app["session"] = make_session()
     if CHECK_INTERVAL > 0:
@@ -683,6 +745,9 @@ def make_app():
     app.router.add_get("/{token}/playlist.m3u", playlist)
     app.router.add_get("/{token}/adult.m3u", playlist_adult)
     app.router.add_get("/{token}/report.txt", report)
+    app.router.add_get("/{token}/tuner.m3u", tuner_playlist)
+    app.router.add_get("/{token}/tuner-adult.m3u", tuner_playlist_adult)
+    app.router.add_get("/{token}/ch/{cid}", channel)
     app.router.add_get("/{token}/s/{data}", stream)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
