@@ -79,16 +79,20 @@ EXTRA_RELAY = os.environ.get("EXTRA_RELAY", "1").strip() != "0"
 EXTRA_DROP = [
     ("18+", r"18\s*\+|\+\s*18|xxx|adult|взросл|доросл|эрот|ерот"),
     ("кіно: фільмотеки", r"кинозал|кіноза|kino\s*zal|kino\+|usba|vod\b"),
-    ("кіно: ефірні кіноканали", r"кин[оа]|фильм|фільм|сериал|серіал|kino|film|movie|serial|cinema|синема"),
+    ("дитячі", r"дет[иcс]|детск|дитяч|kids|child|мульт|cartoon|disney|nickelodeon|nick jr|карусель|малыш|малюк|"
+               r"сказк|казк|anime|аниме"),
+    ("інші країни", r"балти|baltic|латв|latvi|литв|lithuan|эстон|eston|армен|armen|молдов|moldov|казах|kazakh|qazaq|"
+                    r"\b(kz|lv|lt|ee|am)\b|filmzone|\bgo3\b|[԰-֏]"),
     ("спорт", r"спорт|sport|футбол|football|soccer|setanta|eurosport|матч|match|ufc|nba|nhl|теннис|теніс|"
-              r"хокке|хоккей|кхл|khl|fight|бокс|\bbox|dazn|bundesliga|racing|баскет|basket|формул|\bf1\b|\bстарт\b"),
-    ("18+", r"18\s*\+|\+\s*18|xxx|adult|взросл|доросл|эрот|ерот"),
-    ("дитячі", r"дет[иcс]|детск|дитяч|kids|child|мульт|cartoon|disney|nickelodeon|nick jr|карусель|малыш|малюк"),
+              r"хокке|хоккей|кхл|khl|fight|бокс|boxing|dazn|bundesliga|racing|баскет|basket|формул|\bf1\b|\bстарт\b"),
     ("релакс", r"relax|релакс"),
-    ("інші країни", r"балти|baltic|латв|latvi|литв|lithuan|эстон|eston|армен|armen|молдов|moldov|казах|kazakh|qazaq"),
     ("службові", r"ревизия|ревізія"),
     ("радіо", r"fm\b|\bfm|радіо|радио|radio|nostalgie|\bnrj\b|\bmaximum\b"),
 ]
+# Ефірні кіноканали не викидаються, а йдуть у групу «Кіно»
+KINO_NAME = re.compile(r"кин[оа]|кіно|фильм|фільм|сериал|серіал|kino|film|movie|serial|cinema|синема|"
+                       r"\b(bcu|amedia|viju|tv1000|cineman|kernel tv|goldline|mm|box)\b|иллюзион|еврокино|киноман|кинеко", re.I)
+KINO_GROUP = re.compile(r"кино|кіно|kino|cinema|film", re.I)
 if os.environ.get("EXTRA_EXCLUDE"):
     EXTRA_DROP.append(("власний фільтр", os.environ["EXTRA_EXCLUDE"]))
 EXTRA_DROP = [(r, re.compile(p, re.I)) for r, p in EXTRA_DROP]
@@ -218,6 +222,9 @@ def extra_group(block, url) -> str:
     g = group_of(block)
     if ACE_URL.search(url):
         return "Ace Stream"
+    name = block[0].rsplit(",", 1)[-1]
+    if KINO_NAME.search(name) or (KINO_GROUP.search(g) and not is_ukrainian(block)):
+        return "Кіно"
     if is_ukrainian(block):
         return "Україна"
     for name, rx in EXTRA_GROUPS:
@@ -405,10 +412,11 @@ async def collect(session, drops=None):
                     drops.append((reason, group_of(block) or "(без групи)", block[0].rsplit(",", 1)[-1]))
                 continue
             grp = extra_group(block, url)
-            if grp != "Ace Stream" and name_key(block[0]) in ua_keys:
+            if grp not in ("Ace Stream", "Кіно") and name_key(block[0]) in ua_keys:
                 grp = "Україна"   # той самий канал є серед українських в основному списку
             # Ace Stream і українські — напряму; решта — через сервер
-            through = EXTRA_RELAY and url.startswith("http") and grp not in ("Ace Stream", "Україна")
+            through = (EXTRA_RELAY and url.startswith("http") and grp not in ("Ace Stream", "Україна")
+                       and not is_ukrainian(block))   # українські — лише з українського IP
             block = [set_group(block[0], grp)] + block[1:]
             items.append((block, url, through, False, "extra"))
     return items
@@ -479,8 +487,11 @@ async def assemble(session, adult: bool):
 
     groups, order, by_id = {}, [], {}
     for i, it in enumerate(items):
+        ace = bool(ACE_URL.search(it[1]))
         key = name_key(it[0][0]) or f"#{i}"
         tid = tvg_id(it[0][0])
+        if ace:   # Ace Stream — окремо: не підміняє звичайні канали і навпаки
+            key, tid = "ace:" + key, ""
         if tid and tid in by_id and key not in groups:
             key = by_id[tid]               # той самий tvg-id під іншою назвою
         if tid:
@@ -507,7 +518,7 @@ async def assemble(session, adult: bool):
     for block, _, _ in picked:
         sizes[group_of(block)] = sizes.get(group_of(block), 0) + 1
     small = {g: n for g, n in sizes.items()
-             if n <= SMALL_GROUP and g not in (SMALL_GROUP_NAME, "Україна", "Росія", EXTRA_DEFAULT_GROUP)}
+             if n <= SMALL_GROUP and g not in (SMALL_GROUP_NAME, "Україна", "Росія", "Кіно", "Ace Stream", EXTRA_DEFAULT_GROUP)}
     if small and not adult:
         picked = [([set_group(b[0], SMALL_GROUP_NAME)] + b[1:] if group_of(b) in small else b, u, t)
                   for b, u, t in picked]
@@ -574,10 +585,6 @@ async def report(request):
     for reason, grps in sorted(by_reason.items(), key=lambda x: -sum(x[1].values())):
         L.append(f"-- {reason}: {sum(grps.values())}")
         L += [f"{n:6}  {g}" for g, n in sorted(grps.items(), key=lambda x: -x[1])]
-
-    film = sorted({n.strip() for r, _, n in rep["drops"] if r == "кіно: ефірні кіноканали"})
-    L += ["", f"== Ефірні кіноканали, які зараз відкидаються ({len(film)} назв без повторів)"]
-    L += [f"  {n}" for n in film]
 
     L += ["", f"== Злито в «{SMALL_GROUP_NAME}» (групи до {SMALL_GROUP} каналів): {len(rep['small'])}"]
     L += [f"{n:6}  {g}" for g, n in sorted(rep["small"].items(), key=lambda x: -x[1])]
