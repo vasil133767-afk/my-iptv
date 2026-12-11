@@ -314,10 +314,19 @@ def dec(s: str) -> str:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode()
 
 
-def relay_link(base: str, url: str, headers: dict) -> str:
+def url_ext(url: str) -> str:
+    """Розширення посилання для тюнера: .m3u8 для HLS, .ts/.mp4/… для решти,
+    '' якщо його немає (/live, /udp/224.2.2.4:10000) — тоді тюнер сам визначає формат."""
     path = urllib.parse.urlparse(url).path.lower()
-    ext = ".m3u8" if path.endswith(".m3u8") or path.endswith(".m3u") else os.path.splitext(path)[1][:6]
-    link = f"{base}/s/{enc(url)}{ext or ''}"
+    if path.endswith((".m3u8", ".m3u")):
+        return ".m3u8"
+    ext = os.path.splitext(path)[1]
+    return ext if re.fullmatch(r"\.[a-z0-9]{1,5}", ext) else ""
+
+
+def relay_link(base: str, url: str, headers: dict) -> str:
+    ext = url_ext(url)
+    link = f"{base}/s/{enc(url)}{ext}"
     if headers:
         link += "?h=" + enc(json.dumps(headers, separators=(",", ":")))
     return link
@@ -548,10 +557,15 @@ async def build(request, adult: bool, tuner: bool = False):
 
     out, relayed = [header], 0
     for block, url, through, key in picked:
-        cid = channel_id(key) if tuner else ""
+        # Постійна адреса — лише для каналів, що йдуть через сервер. Українські й
+        # Ace Stream (напряму) отримують своє посилання: старі тюнери не йдуть
+        # за переадресацією. Розширення — як у джерела: потік TS під іменем .m3u8
+        # тюнер не розбирає.
+        cid = channel_id(key) if tuner and through and url.startswith("http") else ""
         if cid:
             block = [block[0]] + [b for b in block[1:] if not b.startswith("#EXTVLCOPT")]
-            out.extend(block + [f"{base}/ch/{cid}.m3u8"])
+            out.extend(block + [f"{base}/ch/{cid}{url_ext(url)}"])
+            relayed += 1
             continue
         if through and url.startswith("http"):
             hdrs = channel_headers(block)
@@ -718,13 +732,17 @@ async def channel(request):
     if not cands:
         raise web.HTTPNotFound(text="такого каналу зараз немає в жодному джерелі")
     ordered = [c for c in cands if works(c[1], c[2])] + [c for c in cands if not works(c[1], c[2])]
+    direct = None
     for block, url, through in ordered:
         if not (through and url.startswith("http")):
-            raise web.HTTPFound(url)          # напряму з вашого IP (українські, Ace Stream)
+            direct = direct or url            # напряму — лише якщо через сервер нічого не вийшло
+            continue
         resp = await upstream(request, url, channel_headers(block), may_fail=True)
         if resp is not None:
             return resp
         _alive[url] = False                   # до наступної перевірки вважаємо мертвим
+    if direct:
+        raise web.HTTPFound(direct)           # напряму з вашого IP (українські, Ace Stream)
     raise web.HTTPBadGateway(text="жодне джерело каналу зараз не працює")
 
 
