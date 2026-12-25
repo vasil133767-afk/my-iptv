@@ -122,6 +122,7 @@ CHECK_TIMEOUT = 12
 CHECK_WORKERS = 15
 _alive = {}                                  # url -> True/False за останньою перевіркою
 _stats = {"checked_at": 0.0}
+_nl = {}               # «напряму»-посилання -> 'ok' / 'geo' / 'dead' з Амстердама
 _index = {}            # ключ каналу -> кандидати (block, url, through) за пріоритетом
 _index_time = [0.0]
 
@@ -314,19 +315,10 @@ def dec(s: str) -> str:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode()
 
 
-def url_ext(url: str) -> str:
-    """Розширення посилання для тюнера: .m3u8 для HLS, .ts/.mp4/… для решти,
-    '' якщо його немає (/live, /udp/224.2.2.4:10000) — тоді тюнер сам визначає формат."""
-    path = urllib.parse.urlparse(url).path.lower()
-    if path.endswith((".m3u8", ".m3u")):
-        return ".m3u8"
-    ext = os.path.splitext(path)[1]
-    return ext if re.fullmatch(r"\.[a-z0-9]{1,5}", ext) else ""
-
-
 def relay_link(base: str, url: str, headers: dict) -> str:
-    ext = url_ext(url)
-    link = f"{base}/s/{enc(url)}{ext}"
+    path = urllib.parse.urlparse(url).path.lower()
+    ext = ".m3u8" if path.endswith(".m3u8") or path.endswith(".m3u") else os.path.splitext(path)[1][:6]
+    link = f"{base}/s/{enc(url)}{ext or ''}"
     if headers:
         link += "?h=" + enc(json.dumps(headers, separators=(",", ":")))
     return link
@@ -437,20 +429,28 @@ async def collect(session, drops=None):
 # Перевіряються лише ті, що йдуть через сервер: для них перевірка з Амстердама
 # точна. Канали «напряму» дивляться з українського IP — їх не чіпаємо.
 
-async def probe(session, block, url) -> bool:
+async def probe_status(session, block, url) -> str:
+    """'ok' — працює; 'geo' — 401/403/451 (найчастіше блок за країною: з України може
+    працювати); 'dead' — немає потоку, помилка сервера або тиша."""
     hdrs = {"User-Agent": DEFAULT_UA, **channel_headers(block)}
     try:
         async with session.get(url, headers=hdrs, allow_redirects=True,
                                timeout=ClientTimeout(total=CHECK_TIMEOUT), **proxy_kw()) as r:
+            if r.status in (401, 403, 451):
+                return "geo"
             if r.status >= 400:
-                return False
+                return "dead"
             data = await r.content.read(4096)
             text = data.decode("utf-8", "replace")
             if ".m3u" in url.split("?")[0].lower() or "mpegurl" in r.headers.get("Content-Type", "").lower():
-                return "#EXT" in text
-            return len(data) > 0
+                return "ok" if "#EXT" in text else "dead"
+            return "ok" if data else "dead"
     except Exception:
-        return False
+        return "dead"
+
+
+async def probe(session, block, url) -> bool:
+    return await probe_status(session, block, url) == "ok"
 
 
 async def check_all(app):
@@ -461,17 +461,32 @@ async def check_all(app):
         print(f"перевірка: не вдалося зібрати списки ({type(e).__name__})")
         return
     todo = {it[1]: it[0] for it in items if it[2] and it[1].startswith("http")}
+    # «напряму» (українські): теж пробуємо з Амстердама — якщо відкривається,
+    # канал піде через сервер і для нього запрацює заміна дублем
+    direct = {it[1]: it[0] for it in items
+              if not it[2] and it[1].startswith("http") and not ACE_URL.search(it[1])}
     sem = asyncio.Semaphore(CHECK_WORKERS)
 
     async def one(url, block):
         async with sem:
             _alive[url] = await probe(session, block, url)
 
+    async def one_nl(url, block):
+        async with sem:
+            _nl[url] = await probe_status(session, block, url)
+
     t0 = time.time()
-    await asyncio.gather(*(one(u, b) for u, b in todo.items()))
+    await asyncio.gather(*(one(u, b) for u, b in todo.items()),
+                         *(one_nl(u, b) for u, b in direct.items()))
     for u in list(_alive):          # прибрати посилання, яких уже немає у списках
         if u not in todo:
             del _alive[u]
+    for u in list(_nl):
+        if u not in direct:
+            del _nl[u]
+    nl = [v for v in _nl.values()]
+    print(f"перевірка «напряму» з Амстердама: {len(nl)} — відкриваються {nl.count('ok')} "
+          f"(підуть через сервер), блок за країною {nl.count('geo')}, мертві {nl.count('dead')}", flush=True)
     _stats["checked_at"] = time.time()
     dead = sum(1 for v in _alive.values() if not v)
     print(f"перевірка: {len(todo)} потоків за {time.time() - t0:.0f} с, не працює {dead}", flush=True)
@@ -485,8 +500,43 @@ async def checker_loop(app):
 
 
 def works(url, through) -> bool:
-    """Ще не перевірене або напряму — вважаємо робочим."""
-    return not through or _alive.get(url, True)
+    """Ще не перевірене — вважаємо робочим. «Напряму» мертве лише якщо з Амстердама
+    воно не 403, а саме мертве (404, 500, тиша)."""
+    if through:
+        return _alive.get(url, True)
+    return _nl.get(url) != "dead"
+
+
+def eff_through(url, through) -> bool:
+    """Йде через сервер: за налаштуванням, або «напряму»-канал, що відкривається з Амстердама."""
+    return through or _nl.get(url) == "ok"
+
+
+def verified(url, through) -> bool:
+    """Перевірено, що працює саме з сервера."""
+    return (through and _alive.get(url) is True) or (not through and _nl.get(url) == "ok")
+
+
+def quality_rank(c) -> int:
+    """Чим менше, тим краще: 720p (і 576–720) — першим, далі невідома якість,
+    далі 1080p/4K. Сортування стабільне, тож пріоритет джерел усередині зберігається."""
+    if not MAX_HEIGHT:
+        return 0
+    name = c[0][0].rsplit(",", 1)[-1].lower()
+    m = re.search(r"(\d{3,4})[pi]\b", name)
+    if m:
+        h = int(m.group(1))
+        return 0 if 540 <= h <= MAX_HEIGHT else (2 if h > MAX_HEIGHT else 1)
+    if re.search(r"\b(uhd|4k|fhd|1080)\b", name):
+        return 2
+    return 1
+
+
+def order_cands(cands):
+    """Спершу перевірено робочі (за пріоритетом), далі неперевірені/«блок за країною», мертві в кінці."""
+    a = sorted([c for c in cands if verified(c[1], c[2])], key=quality_rank)
+    b = sorted([c for c in cands if not verified(c[1], c[2]) and works(c[1], c[2])], key=quality_rank)
+    return a + b, [c for c in cands if not works(c[1], c[2])]
 
 
 async def assemble(session, adult: bool):
@@ -515,14 +565,15 @@ async def assemble(session, adult: bool):
     picked, dead_list, st = [], [], {"dups": 0, "replaced": 0}
     for key in order:
         cands = groups[key]
-        pick = next((c for c in cands if works(c[1], c[2])), None)
+        good, _bad = order_cands(cands)
+        pick = good[0] if good else None
         if pick is None:
             dead_list.append((group_of(cands[0][0]), cands[0][0][0].rsplit(",", 1)[-1], len(cands)))
             continue
         st["dups"] += len(cands) - 1
         if pick is not cands[0]:
             st["replaced"] += 1
-        picked.append(([cands[0][0][0]] + pick[0][1:], pick[1], pick[2], key))
+        picked.append(([cands[0][0][0]] + pick[0][1:], pick[1], eff_through(pick[1], pick[2]), key))
         _index[key] = [(c[0], c[1], c[2]) for c in cands]
 
     # дрібні групи -> «Інше»
@@ -557,15 +608,10 @@ async def build(request, adult: bool, tuner: bool = False):
 
     out, relayed = [header], 0
     for block, url, through, key in picked:
-        # Постійна адреса — лише для каналів, що йдуть через сервер. Українські й
-        # Ace Stream (напряму) отримують своє посилання: старі тюнери не йдуть
-        # за переадресацією. Розширення — як у джерела: потік TS під іменем .m3u8
-        # тюнер не розбирає.
-        cid = channel_id(key) if tuner and through and url.startswith("http") else ""
+        cid = channel_id(key) if tuner else ""
         if cid:
             block = [block[0]] + [b for b in block[1:] if not b.startswith("#EXTVLCOPT")]
-            out.extend(block + [f"{base}/ch/{cid}{url_ext(url)}"])
-            relayed += 1
+            out.extend(block + [f"{base}/ch/{cid}.m3u8"])
             continue
         if through and url.startswith("http"):
             hdrs = channel_headers(block)
@@ -636,6 +682,34 @@ async def report(request):
     return web.Response(text="\n".join(L) + "\n", content_type="text/plain", charset="utf-8")
 
 
+MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "720"))   # 0 — не обмежувати
+
+
+def limit_variants(text: str) -> str:
+    """У списку якостей (master-плейлисті) лишає варіанти до MAX_HEIGHT (720p).
+    Якщо таких немає — лишає найменший. Без RESOLUTION у варіантів — нічого не міняє."""
+    if not MAX_HEIGHT or "#EXT-X-STREAM-INF" not in text:
+        return text
+    lines = text.splitlines()
+    variants, i = [], 0
+    while i < len(lines):
+        if lines[i].startswith("#EXT-X-STREAM-INF"):
+            m = re.search(r"RESOLUTION=\d+x(\d+)", lines[i])
+            j = i + 1
+            while j < len(lines) and (not lines[j].strip() or lines[j].startswith("#")):
+                j += 1
+            if not m or j >= len(lines):
+                return text
+            variants.append((int(m.group(1)), i, j))
+            i = j
+        i += 1
+    if len(variants) < 2:
+        return text
+    keep = [v for v in variants if v[0] <= MAX_HEIGHT] or [min(variants)]
+    drop = {k for v in variants if v not in keep for k in range(v[1], v[2] + 1)}
+    return "\n".join(l for n, l in enumerate(lines) if n not in drop) + "\n"
+
+
 def rewrite_m3u8(text: str, src: str, base: str, headers: dict) -> str:
     def fix(u):
         return relay_link(base, urllib.parse.urljoin(src, u), headers)
@@ -652,14 +726,90 @@ def rewrite_m3u8(text: str, src: str, base: str, headers: dict) -> str:
     return "\n".join(out) + "\n"
 
 
+# ---------- буфер для каналів через сервер ----------
+# HOLDBACK: тюнер бачить список без найсвіжіших фрагментів -> стартує трохи позаду
+#           прямого ефіру й має запас (фрагмент зазвичай 4–6 с).
+# PREFETCH: сервер наперед завантажує найновіші фрагменти, поки тюнер їх ще не попросив.
+HOLDBACK = int(os.environ.get("HOLDBACK", "1"))
+PREFETCH = int(os.environ.get("PREFETCH", "3"))
+SEG_CACHE_MB = int(os.environ.get("SEG_CACHE_MB", "120"))
+_seg = {}       # url -> (time, bytes, content_type)
+_seg_busy = {}  # url -> asyncio.Task
+
+
+def seg_cache_trim():
+    now = time.time()
+    for u in [u for u, v in _seg.items() if now - v[0] > 90]:
+        _seg.pop(u, None)
+    total = sum(len(v[1]) for v in _seg.values())
+    for u, v in sorted(_seg.items(), key=lambda x: x[1][0]):
+        if total <= SEG_CACHE_MB * 1_000_000:
+            break
+        total -= len(v[1])
+        _seg.pop(u, None)
+
+
+async def fetch_segment(session, url, headers):
+    try:
+        async with session.get(url, headers={"User-Agent": DEFAULT_UA, **headers}, allow_redirects=True,
+                               timeout=ClientTimeout(total=40, sock_connect=8, sock_read=15), **proxy_kw()) as r:
+            if r.status >= 400:
+                return None
+            data = await r.read()
+            _seg[url] = (time.time(), data, r.headers.get("Content-Type", "video/mp2t"))
+            seg_cache_trim()
+            return _seg[url]
+    except Exception:
+        return None
+    finally:
+        _seg_busy.pop(url, None)
+
+
+def prefetch(session, urls, headers):
+    for u in urls:
+        if u not in _seg and u not in _seg_busy:
+            _seg_busy[u] = asyncio.create_task(fetch_segment(session, u, headers))
+
+
+def buffer_playlist(text: str, src: str, session, headers) -> str:
+    """Медіа-плейлист (з фрагментами): прибрати HOLDBACK найсвіжіших і почати
+    завантажувати PREFETCH останніх у пам'ять сервера."""
+    if "#EXTINF" not in text or "#EXT-X-ENDLIST" in text:
+        return text
+    lines = text.splitlines()
+    seg_idx = [i for i, l in enumerate(lines) if l.strip() and not l.startswith("#")]
+    if HOLDBACK and len(seg_idx) > HOLDBACK + 2:
+        cut = set()
+        for i in seg_idx[-HOLDBACK:]:
+            cut.add(i)
+            j = i - 1
+            while j >= 0 and lines[j].startswith("#") and not lines[j].startswith("#EXTM3U"):
+                cut.add(j)        # #EXTINF і супутні теги цього фрагмента
+                if lines[j].startswith("#EXTINF"):
+                    break
+                j -= 1
+        lines = [l for n, l in enumerate(lines) if n not in cut]
+        seg_idx = [i for i, l in enumerate(lines) if l.strip() and not l.startswith("#")]
+    if PREFETCH:
+        prefetch(session, [urllib.parse.urljoin(src, lines[i].strip()) for i in seg_idx[-PREFETCH:]], headers)
+    return "\n".join(lines) + "\n"
+
+
 async def upstream(request, url: str, headers: dict, may_fail: bool = False):
     """Віддати потік з джерела через сервер. may_fail=True: якщо джерело не працює,
     повернути None (щоб спробувати інше), а не помилку."""
+    session: ClientSession = request.app["session"]
+    if "Range" not in request.headers:
+        if url in _seg_busy:                      # уже завантажується наперед — дочекатися
+            await asyncio.shield(_seg_busy[url])
+        if url in _seg:                           # фрагмент уже в буфері сервера
+            _, data, ctype = _seg[url]
+            return web.Response(body=data, content_type=(ctype.split(";")[0] or "video/mp2t"))
+
     up_headers = {"User-Agent": DEFAULT_UA, **headers}
     if "Range" in request.headers:
         up_headers["Range"] = request.headers["Range"]
 
-    session: ClientSession = request.app["session"]
     try:
         r = await session.get(url, headers=up_headers, allow_redirects=True,
                               timeout=ClientTimeout(total=None, sock_connect=8, sock_read=15), **proxy_kw())
@@ -680,6 +830,8 @@ async def upstream(request, url: str, headers: dict, may_fail: bool = False):
             body = await r.content.read(5_000_000)
             text = body.decode("utf-8", "replace")
             if "#EXTM3U" in text:
+                text = limit_variants(text)
+                text = buffer_playlist(text, str(r.url), session, headers)
                 return web.Response(text=rewrite_m3u8(text, str(r.url), base_url(request), headers),
                                     content_type="application/vnd.apple.mpegurl",
                                     headers={"Cache-Control": "no-cache"})
@@ -731,18 +883,17 @@ async def channel(request):
     cands = _index.get(key)
     if not cands:
         raise web.HTTPNotFound(text="такого каналу зараз немає в жодному джерелі")
-    ordered = [c for c in cands if works(c[1], c[2])] + [c for c in cands if not works(c[1], c[2])]
-    direct = None
-    for block, url, through in ordered:
-        if not (through and url.startswith("http")):
-            direct = direct or url            # напряму — лише якщо через сервер нічого не вийшло
-            continue
+    good, bad = order_cands(cands)
+    for block, url, through in good + bad:
+        if not (eff_through(url, through) and url.startswith("http")):
+            raise web.HTTPFound(url)          # напряму з вашого IP (українські з блоком за країною, Ace)
         resp = await upstream(request, url, channel_headers(block), may_fail=True)
         if resp is not None:
             return resp
-        _alive[url] = False                   # до наступної перевірки вважаємо мертвим
-    if direct:
-        raise web.HTTPFound(direct)           # напряму з вашого IP (українські, Ace Stream)
+        if through:
+            _alive[url] = False               # до наступної перевірки вважаємо мертвим
+        else:
+            _nl[url] = "dead"
     raise web.HTTPBadGateway(text="жодне джерело каналу зараз не працює")
 
 
